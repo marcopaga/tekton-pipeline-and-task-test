@@ -62,7 +62,8 @@ jobs:
 
       - name: Install Flux components (no GitHub token required)
         run: |
-          flux install --wait
+          flux install
+          kubectl -n flux-system wait --for=condition=Available deployment --all --timeout=240s
 
       - name: Start GitOps reconciliation from committed state
         run: |
@@ -76,7 +77,7 @@ jobs:
 
       - name: Wait for flux-system Kustomization
         run: |
-          kubectl -n flux-system wait --for=condition=READY=True --timeout=300s \
+          kubectl -n flux-system wait --for=condition=Ready=True --timeout=300s \
             kustomization/flux-system
 
       - name: Wait for Tekton Kustomizations to be created and ready
@@ -90,7 +91,7 @@ jobs:
             echo "waiting for tekton Kustomizations to appear ($i/60)..."
             sleep 5
           done
-          kubectl -n flux-system wait --for=condition=READY=True --timeout=600s \
+          kubectl -n flux-system wait --for=condition=Ready=True --timeout=600s \
             kustomization tekton-base tekton-tasks tekton-triggers tekton-ci-config
           kubectl -n flux-system get kustomizations
 
@@ -107,7 +108,7 @@ jobs:
         run: |
           PIPELINE_RUN_NAME=$(kubectl create -n tekton-pipelines -f ./hello-goodbye-pipeline-run.yaml -o json | jq -r '.metadata.name')
           echo "PIPELINE_RUN_NAME=${PIPELINE_RUN_NAME}" >> "$GITHUB_ENV"
-          kubectl -n tekton-pipelines wait --for=condition=SUCCEEDED=True --timeout=300s \
+          kubectl -n tekton-pipelines wait --for=condition=Succeeded=True --timeout=300s \
             "pipelinerun/${PIPELINE_RUN_NAME}"
           tkn pr --namespace tekton-pipelines logs "${PIPELINE_RUN_NAME}"
 
@@ -118,16 +119,31 @@ jobs:
           EXPECTED_REPO_URL=$(jq -r '.repository.git_http_url' gitlab-push-event.json)
           echo "Expecting revision ${EXPECTED_REVISION} and repo ${EXPECTED_REPO_URL} in triggered run logs"
 
+          # The EventListener service (el-gitlab-listener) is created by the
+          # triggers controller; port-forward straight to it (bypasses ingress).
+          for i in $(seq 1 24); do
+            kubectl -n tekton-pipelines get svc el-gitlab-listener >/dev/null 2>&1 && break
+            echo "waiting for el-gitlab-listener service ($i/24)..."
+            sleep 5
+          done
+          kubectl -n tekton-pipelines port-forward svc/el-gitlab-listener 8081:8080 &
+          PF_PID=$!
+          sleep 5
+
           EVENT_ID=$(./trigger-tekton.sh | jq -r '.eventID')
           echo "EVENT_ID=${EVENT_ID}"
 
-          # Wait for the trigger to create the PipelineRun, then for success.
+          # Triggers creates the PipelineRun in the EventListener's namespace;
+          # search all namespaces to stay robust, then wait for success there.
+          RUN_NS=""
           PIPELINE_RUN_NAME=""
           for i in $(seq 1 36); do
-            PIPELINE_RUN_NAME=$(kubectl -n tekton-pipelines get pipelineruns \
+            FOUND=$(kubectl get pipelineruns -A \
               -l "triggers.tekton.dev/triggers-eventid=${EVENT_ID}" \
-              -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-            if [ -n "${PIPELINE_RUN_NAME}" ]; then
+              -o jsonpath='{.items[0].metadata.namespace}{" "}{.items[0].metadata.name}' 2>/dev/null || true)
+            if [ -n "${FOUND}" ]; then
+              RUN_NS=$(echo "${FOUND}" | cut -d' ' -f1)
+              PIPELINE_RUN_NAME=$(echo "${FOUND}" | cut -d' ' -f2)
               break
             fi
             echo "waiting for triggered PipelineRun ($i/36)..."
@@ -135,16 +151,21 @@ jobs:
           done
           if [ -z "${PIPELINE_RUN_NAME}" ]; then
             echo "No PipelineRun created for event ${EVENT_ID}"
+            kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 || true
             exit 1
           fi
-          echo "Triggered PipelineRun: ${PIPELINE_RUN_NAME}"
-          kubectl -n tekton-pipelines wait --for=condition=SUCCEEDED=True --timeout=300s \
-            "pipelinerun/${PIPELINE_RUN_NAME}"
+          echo "Triggered PipelineRun: ${RUN_NS}/${PIPELINE_RUN_NAME}"
+          kubectl -n "${RUN_NS}" wait --for=condition=Succeeded=True --timeout=300s \
+            "pipelinerun/${PIPELINE_RUN_NAME}" || {
+              kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 || true
+              exit 1
+            }
 
-          LOGS=$(tkn pr --namespace tekton-pipelines logs "${PIPELINE_RUN_NAME}")
+          LOGS=$(tkn pr --namespace "${RUN_NS}" logs "${PIPELINE_RUN_NAME}")
           echo "${LOGS}"
           grep -qF "${EXPECTED_REVISION}" <<< "${LOGS}" || { echo "revision not found in logs"; exit 1; }
           grep -qF "${EXPECTED_REPO_URL}" <<< "${LOGS}" || { echo "repository url not found in logs"; exit 1; }
+          kill "${PF_PID}" 2>/dev/null || true
           echo "Trigger chain verified: webhook -> EventListener -> PipelineRun with expected parameters"
 
       - name: Collect diagnostics on failure
@@ -159,6 +180,8 @@ jobs:
             kubectl -n flux-system describe kustomizations || true
             echo "--- tekton pipelineruns ---"
             kubectl -n tekton-pipelines get pipelineruns || true
+            echo "--- eventlistener logs ---"
+            kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=80 || true
             echo "--- recent events ---"
             kubectl get events -A --sort-by=.lastTimestamp | tail -80 || true
             echo "--- last pipelinerun logs ---"

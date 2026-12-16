@@ -1,9 +1,10 @@
 name: create-cluster
 
+# Manual-only: superseded by e2e-test.yml, which needs no repository secret.
+# This workflow requires secrets.FLUX_GITHUB_TOKEN (flux bootstrap commits the
+# generated components back to the branch); the secret is not configured.
 on:
-  push:
-    branches:
-    - "*"
+  workflow_dispatch:
 
 jobs:
   build:
