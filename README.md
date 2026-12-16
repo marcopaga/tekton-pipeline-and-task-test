@@ -2,7 +2,30 @@
 
 A self-contained demo of a Tekton CI system, deployed with Flux GitOps onto a throwaway k3d cluster. A secret-free GitHub Actions workflow rebuilds the cluster on every push to `main` and proves the whole chain end to end: Flux reconciles the Tekton stack, a sample PipelineRun finishes, and a simulated GitLab webhook kicks off a second, parameterized PipelineRun.
 
-![Layout of the demo](demo.png)
+```mermaid
+flowchart TD
+    gitlab["GitLab push webhook<br/>POST localhost:8081"]
+
+    subgraph triggers["Tekton Triggers"]
+        el["EventListener<br/>gitlab-listener"]
+        ic["Interceptor<br/>verify token"]
+        bind["TriggerBinding<br/>git-revision, git-repository-url"]
+        tpl["TriggerTemplate"]
+        el --> ic --> bind --> tpl
+    end
+
+    subgraph runtime["Tekton Pipelines"]
+        pr["PipelineRun<br/>show-parameter-triggered-*"]
+        tr["TaskRun"]
+        task["Task<br/>echo-parameter"]
+        step["step: hello<br/>echo repo + revision"]
+        pr --> tr --> task --> step
+    end
+
+    gitlab --> el
+    tpl -->|"creates"| pr
+    dash["Tekton Dashboard"] -.->|"observes"| pr
+```
 
 ## Architecture
 
