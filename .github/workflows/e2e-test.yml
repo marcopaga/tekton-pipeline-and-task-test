@@ -233,12 +233,24 @@ jobs:
           PF_PID=$!
           sleep 5
 
-          if ! TRIGGER_RESPONSE=$(./trigger-tekton.sh 2>&1); then
-            echo "::error title=webhook request failed::$(tr '\n' '|' <<< "${TRIGGER_RESPONSE}" | head -c 4000)"
+          # trigger-tekton.sh runs `curl -v`: verbose chatter goes to stderr,
+          # the response body to stdout. Capture them separately - jq must never
+          # see the verbose noise (jq exits 5 on parse errors, which under the
+          # default `set -e` silently kills this step; that was e2e run #6).
+          TRIGGER_RC=0
+          TRIGGER_BODY=$(./trigger-tekton.sh 2>/tmp/trigger-verbose.log) || TRIGGER_RC=$?
+          echo "::notice title=webhook response::curl_rc=${TRIGGER_RC} body=$(head -c 300 <<< "${TRIGGER_BODY}" | tr '\n' '|')"
+          if [ "${TRIGGER_RC}" -ne 0 ]; then
+            echo "::error title=webhook request failed (curl rc=${TRIGGER_RC})::$(tail -c 2000 /tmp/trigger-verbose.log | tr '\n' '|' | head -c 2000)"
             echo "::error title=listener logs after webhook failure::$(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 4000)"
             exit 1
           fi
-          EVENT_ID=$(jq -r '.eventID' <<< "${TRIGGER_RESPONSE}")
+          EVENT_ID=$(jq -r '.eventID' <<< "${TRIGGER_BODY}" 2>/dev/null) || EVENT_ID=""
+          if [ -z "${EVENT_ID}" ] || [ "${EVENT_ID}" = "null" ]; then
+            echo "::error title=no eventID in webhook response::body=$(head -c 2000 <<< "${TRIGGER_BODY}" | tr '\n' '|') | verbose tail: $(tail -c 2000 /tmp/trigger-verbose.log | tr '\n' '|' | head -c 2000)"
+            echo "::error title=listener logs after empty eventID::$(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 4000)"
+            exit 1
+          fi
           echo "EVENT_ID=${EVENT_ID}"
 
           # Triggers creates the PipelineRun in the EventListener's namespace;
