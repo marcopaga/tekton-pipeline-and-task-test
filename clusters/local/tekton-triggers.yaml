@@ -12,5 +12,4 @@ spec:
   dependsOn:
   - name: tekton-ci-config
   prune: true
-  validation: client
   targetNamespace: tekton-pipelines
