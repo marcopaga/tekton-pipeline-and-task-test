@@ -11,11 +11,11 @@ This is a Tekton CI demo repository that deploys and configures a Tekton CI syst
 ### Directory Structure
 
 - **clusters/local/** - Flux Kustomization definitions that define what gets deployed to the cluster
-  - **flux-system/** - Flux bootstrap configuration (Flux v2.6.4)
+  - **flux-system/** - Flux bootstrap configuration (Flux v2.10.2)
   - `tekton-base.yaml`, `tekton-ci-config.yaml`, `tekton-tasks.yaml`, `tekton-triggers.yaml` - Flux Kustomization resources that reference the corresponding directories
 
 - **tekton-base/** - Base Tekton installation (pipeline runtime and dashboard)
-  - Installs Tekton Pipelines v1.9.0 LTS and Dashboard v0.64.0 from upstream releases
+  - Installs Tekton Pipelines v1.19.0 and Dashboard v0.75.0 from upstream releases
 
 - **tekton-tasks/** - Reusable Tekton tasks from the catalog
   - Imports tasks from Tekton Catalog: git-clone (v0.10), buildah (v0.9), buildpacks (v0.6)
@@ -26,7 +26,7 @@ This is a Tekton CI demo repository that deploys and configures a Tekton CI syst
   - Custom tasks: hello, goodbye, echo-parameter, random-number-generator
 
 - **tekton-triggers/** - Event-driven pipeline execution
-  - Uses Tekton Triggers v0.34.0
+  - Uses Tekton Triggers v0.37.5
   - `gitlab-trigger-pipeline-listener.yaml` - EventListener that responds to GitLab Push Hook events
   - Extracts git revision and repository URL from webhook payload
   - Automatically creates PipelineRuns when triggered
@@ -131,8 +131,8 @@ kubectl get pipelineruns -n tekton-pipelines -l triggers.tekton.dev/triggers-eve
 ## Validation
 
 The repository uses GitHub Actions for CI (`.github/workflows/create-cluster.yml`). On every push, it:
-1. Creates a K3d cluster (K3d v5.8.3)
-2. Bootstraps Flux (Flux CLI v2.7.5)
+1. Creates a K3d cluster (K3d v5.9.0)
+2. Bootstraps Flux (Flux CLI v2.10.2)
 3. Waits for all Kustomizations to be ready
 4. Executes a test pipeline run
 5. Triggers and verifies webhook-based pipeline execution
@@ -141,13 +141,13 @@ This ensures all Tekton configurations are valid and deployable.
 
 ## Component Versions
 
-This repository uses the following pinned versions (last updated: February 2025):
+This repository uses the following pinned versions (last updated: December 2026):
 
 ### Tekton Components
-- **Tekton Pipelines**: v1.9.0 LTS (released Jan 2025)
-- **Tekton Dashboard**: v0.64.0 (released Dec 2025)
-- **Tekton Triggers**: v0.34.0 (released Nov 2024)
-- **Tekton CLI (tkn)**: v0.43.0 (released Nov 2025)
+- **Tekton Pipelines**: v1.19.0 (released Nov 2026)
+- **Tekton Dashboard**: v0.75.0 (released Dec 2026)
+- **Tekton Triggers**: v0.37.5 (released Dec 2026)
+- **Tekton CLI (tkn)**: v0.47.1 (released Dec 2026)
 
 ### Catalog Tasks
 - **git-clone**: v0.10
@@ -155,8 +155,8 @@ This repository uses the following pinned versions (last updated: February 2025)
 - **buildpacks**: v0.6
 
 ### Infrastructure
-- **Flux CD**: v2.6.4 (components) / v2.7.5 (CLI)
-- **K3d**: v5.8.3
+- **Flux CD**: v2.10.2 (components and CLI)
+- **K3d**: v5.9.0
 
 ### CI/CD
 - **GitHub Actions**: actions/checkout@v6

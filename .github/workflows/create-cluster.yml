@@ -17,17 +17,17 @@ jobs:
 
       - name: Install K3d, Flux, Tekton CLI & jq (pinned versions)
         run: |
-          # Install K3d v5.8.3
-          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.8.3 bash
+          # Install K3d v5.9.0
+          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
 
-          # Install Flux CLI v2.7.5
-          curl -s https://fluxcd.io/install.sh | sudo FLUX_VERSION=2.7.5 bash
+          # Install Flux CLI v2.10.2
+          curl -s https://fluxcd.io/install.sh | sudo FLUX_VERSION=2.10.2 bash
 
-          # Install Tekton CLI v0.43.0
-          curl -LO https://github.com/tektoncd/cli/releases/download/v0.43.0/tkn_0.43.0_Linux_x86_64.tar.gz
-          tar xzf tkn_0.43.0_Linux_x86_64.tar.gz
+          # Install Tekton CLI v0.47.1
+          curl -LO https://github.com/tektoncd/cli/releases/download/v0.47.1/tkn_0.47.1_Linux_x86_64.tar.gz
+          tar xzf tkn_0.47.1_Linux_x86_64.tar.gz
           sudo install tkn /usr/local/bin/tkn
-          rm tkn tkn_0.43.0_Linux_x86_64.tar.gz
+          rm tkn tkn_0.47.1_Linux_x86_64.tar.gz
 
           # Install jq
           sudo apt-get update && sudo apt-get install -y jq

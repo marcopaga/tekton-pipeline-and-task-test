@@ -2,8 +2,8 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: tekton-triggers
 resources:
-- https://infra.tekton.dev/tekton-releases/triggers/previous/v0.34.0/release.yaml
-- https://infra.tekton.dev/tekton-releases/triggers/previous/v0.34.0/interceptors.yaml
+- https://infra.tekton.dev/tekton-releases/triggers/previous/v0.37.5/release.yaml
+- https://infra.tekton.dev/tekton-releases/triggers/previous/v0.37.5/interceptors.yaml
 - ./rbac.yaml
 - ./gitlab-secret.yaml
 - ./gitlab-trigger-pipeline-listener.yaml
