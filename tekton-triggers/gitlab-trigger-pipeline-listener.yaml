@@ -42,4 +42,13 @@ spec:
                     value: $(tt.params.git-repository-url)
                   - name: git-revision
                     value: $(tt.params.git-revision)
+                taskRunTemplate:
+                  podTemplate:
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65532
+                      runAsGroup: 65532
+                      fsGroup: 65532
+                      seccompProfile:
+                        type: RuntimeDefault
 

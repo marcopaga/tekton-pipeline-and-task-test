@@ -6,23 +6,8 @@ resources:
 
 # The Tekton release labels these namespaces with
 #   pod-security.kubernetes.io/enforce: restricted
-# Tekton's own components satisfy that profile (they run as UID 65532 with a
-# full restricted securityContext), but the example/demo tasks in this repo use
-# plain bash images that run as root. Under `restricted` enforcement the task
-# pods are rejected at admission (TaskRun reason: PodAdmissionFailed).
-# For this self-contained demo we remove the enforce label so the simple tasks
-# can run. A production setup should instead make every task PSA-compliant
-# (runAsNonRoot, drop ALL capabilities, seccomp RuntimeDefault, ...).
-patches:
-- target:
-    kind: Namespace
-    name: tekton-pipelines
-  patch: |-
-    - op: remove
-      path: /metadata/labels/pod-security.kubernetes.io~1enforce
-- target:
-    kind: Namespace
-    name: tekton-pipelines-resolvers
-  patch: |-
-    - op: remove
-      path: /metadata/labels/pod-security.kubernetes.io~1enforce
+# and that enforcement stays in place. Tekton's own components already satisfy
+# the profile. The demo tasks in tekton-ci-config were hardened to match: every
+# step runs as a non-root user with no privilege escalation, no Linux
+# capabilities and seccomp RuntimeDefault, and the PipelineRuns set fsGroup so
+# result and script volumes remain writable for that user.

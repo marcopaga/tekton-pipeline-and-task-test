@@ -6,6 +6,17 @@ spec:
   results:
     - name: random-number
       description: "The created random-number"
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+      seccompProfile:
+        type: RuntimeDefault
   steps:
     - name: create-random-number
       image: bash:latest

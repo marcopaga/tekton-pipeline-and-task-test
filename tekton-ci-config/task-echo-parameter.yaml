@@ -8,6 +8,17 @@ spec:
       type: string
     - name: git-revision
       type: string
+  stepTemplate:
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+      seccompProfile:
+        type: RuntimeDefault
   steps:
     - name: hello
       image: bash:latest
