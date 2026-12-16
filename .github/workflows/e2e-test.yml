@@ -212,13 +212,23 @@ jobs:
           EXPECTED_REPO_URL=$(jq -r '.repository.git_http_url' gitlab-push-event.json)
           echo "Expecting revision ${EXPECTED_REVISION} and repo ${EXPECTED_REPO_URL} in triggered run logs"
 
-          # The EventListener service (el-gitlab-listener) is created by the
-          # triggers controller; port-forward straight to it (bypasses ingress).
-          for i in $(seq 1 24); do
-            kubectl -n tekton-pipelines get svc el-gitlab-listener >/dev/null 2>&1 && break
-            echo "waiting for el-gitlab-listener service ($i/24)..."
+          # The EventListener service + deployment (prefixed "el-") are created
+          # by the triggers controller. Wait for a Ready endpoint - that is what
+          # port-forward needs; firing the webhook before the listener pod is
+          # Ready would just drop the event (image pulls are slow on a fresh node).
+          READY_IPS=""
+          for i in $(seq 1 48); do
+            READY_IPS=$(kubectl -n tekton-pipelines get endpoints el-gitlab-listener \
+              -o jsonpath='{range .subsets[*].addresses[*]}{.ip}{" "}{end}' 2>/dev/null | tr -d ' ')
+            [ -n "${READY_IPS}" ] && break
+            echo "waiting for listener endpoint ($i/48)..."
             sleep 5
           done
+          if [ -z "${READY_IPS}" ]; then
+            echo "::error title=EventListener never became ready::endpoints: $(kubectl -n tekton-pipelines get endpoints el-gitlab-listener -o yaml 2>/dev/null | head -c 2000 | tr '\n' '|')"
+            diagnose_cluster_state "EventListener readiness"
+            exit 1
+          fi
           kubectl -n tekton-pipelines port-forward svc/el-gitlab-listener 8081:8080 &
           PF_PID=$!
           sleep 5
