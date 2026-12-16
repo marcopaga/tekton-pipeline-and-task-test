@@ -1,0 +1,181 @@
+# End-to-end test of the Tekton CI system:
+# k3d cluster -> Flux GitOps (from the committed clusters/local state) -> Tekton stack
+# -> sample PipelineRun -> GitLab webhook trigger -> parameterized PipelineRun.
+#
+# Unlike create-cluster.yml this pipeline needs NO repository secret:
+# the repo is public, so Flux fetches it anonymously. It also never writes
+# back to the repository (no `flux bootstrap` commits).
+#
+# NOTE: the cluster reconciles from the branch on GitHub, so this tests the
+# pushed state of ${{ github.ref_name }}, not local-only commits.
+
+name: e2e-test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  K3D_VERSION: v5.9.0
+  FLUX_VERSION: 2.10.2
+  TKN_VERSION: 0.47.1
+  CLUSTER_NAME: e2e
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install K3d, Flux CLI & Tekton CLI (pinned versions)
+        run: |
+          # Install K3d
+          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG="${K3D_VERSION}" bash
+
+          # Install Flux CLI
+          curl -s https://fluxcd.io/install.sh | sudo FLUX_VERSION="${FLUX_VERSION}" bash
+
+          # Install Tekton CLI
+          curl -LO "https://github.com/tektoncd/cli/releases/download/v${TKN_VERSION}/tkn_${TKN_VERSION}_Linux_x86_64.tar.gz"
+          tar xzf "tkn_${TKN_VERSION}_Linux_x86_64.tar.gz"
+          sudo install tkn /usr/local/bin/tkn
+          rm tkn "tkn_${TKN_VERSION}_Linux_x86_64.tar.gz"
+
+      - name: Verify installed tool versions
+        run: |
+          k3d version
+          flux --version
+          tkn version
+
+      - name: Create K3d cluster
+        run: |
+          k3d cluster create "${CLUSTER_NAME}" -p "8081:80@loadbalancer" --agents 2
+          kubectl cluster-info
+
+      - name: Install Flux components (no GitHub token required)
+        run: |
+          flux install --wait
+
+      - name: Start GitOps reconciliation from committed state
+        run: |
+          # gotk-sync.yaml creates the flux-system GitRepository + Kustomization
+          kubectl apply -f clusters/local/flux-system/gotk-sync.yaml
+
+          # The repo is public: drop the (bootstrap-only) auth secret reference
+          # and point the source at the branch under test.
+          kubectl patch gitrepository flux-system -n flux-system --type=merge \
+            -p "{\"spec\":{\"ref\":{\"branch\":\"${GITHUB_REF_NAME}\"},\"secretRef\":null}}"
+
+      - name: Wait for flux-system Kustomization
+        run: |
+          kubectl -n flux-system wait --for=condition=READY=True --timeout=300s \
+            kustomization/flux-system
+
+      - name: Wait for Tekton Kustomizations to be created and ready
+        run: |
+          # The flux-system Kustomization creates the four Tekton Kustomizations;
+          # poll until they exist, then require READY (no continue-on-error).
+          for i in $(seq 1 60); do
+            if kubectl -n flux-system get kustomization tekton-base >/dev/null 2>&1; then
+              break
+            fi
+            echo "waiting for tekton Kustomizations to appear ($i/60)..."
+            sleep 5
+          done
+          kubectl -n flux-system wait --for=condition=READY=True --timeout=600s \
+            kustomization tekton-base tekton-tasks tekton-triggers tekton-ci-config
+          kubectl -n flux-system get kustomizations
+
+      - name: Assert Tekton stack is deployed
+        run: |
+          kubectl -n tekton-pipelines get deployments
+          tkn pipeline list -n tekton-pipelines | tee /tmp/pipelines.txt
+          grep -q "hello-goodbye-pipeline" /tmp/pipelines.txt || { echo "hello-goodbye-pipeline missing"; exit 1; }
+          grep -q "show-parameter-pipeline" /tmp/pipelines.txt || { echo "show-parameter-pipeline missing"; exit 1; }
+          tkn task list -n tekton-pipelines | tee /tmp/tasks.txt
+          grep -q "git-clone" /tmp/tasks.txt || { echo "catalog task git-clone missing"; exit 1; }
+
+      - name: Run hello-goodbye PipelineRun to completion
+        run: |
+          PIPELINE_RUN_NAME=$(kubectl create -n tekton-pipelines -f ./hello-goodbye-pipeline-run.yaml -o json | jq -r '.metadata.name')
+          echo "PIPELINE_RUN_NAME=${PIPELINE_RUN_NAME}" >> "$GITHUB_ENV"
+          kubectl -n tekton-pipelines wait --for=condition=SUCCEEDED=True --timeout=300s \
+            "pipelinerun/${PIPELINE_RUN_NAME}"
+          tkn pr --namespace tekton-pipelines logs "${PIPELINE_RUN_NAME}"
+
+      - name: Fire GitLab webhook and verify triggered PipelineRun
+        run: |
+          # Expected values come from the fixture itself - nothing hardcoded.
+          EXPECTED_REVISION=$(jq -r '.checkout_sha' gitlab-push-event.json)
+          EXPECTED_REPO_URL=$(jq -r '.repository.git_http_url' gitlab-push-event.json)
+          echo "Expecting revision ${EXPECTED_REVISION} and repo ${EXPECTED_REPO_URL} in triggered run logs"
+
+          EVENT_ID=$(./trigger-tekton.sh | jq -r '.eventID')
+          echo "EVENT_ID=${EVENT_ID}"
+
+          # Wait for the trigger to create the PipelineRun, then for success.
+          PIPELINE_RUN_NAME=""
+          for i in $(seq 1 36); do
+            PIPELINE_RUN_NAME=$(kubectl -n tekton-pipelines get pipelineruns \
+              -l "triggers.tekton.dev/triggers-eventid=${EVENT_ID}" \
+              -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+            if [ -n "${PIPELINE_RUN_NAME}" ]; then
+              break
+            fi
+            echo "waiting for triggered PipelineRun ($i/36)..."
+            sleep 5
+          done
+          if [ -z "${PIPELINE_RUN_NAME}" ]; then
+            echo "No PipelineRun created for event ${EVENT_ID}"
+            exit 1
+          fi
+          echo "Triggered PipelineRun: ${PIPELINE_RUN_NAME}"
+          kubectl -n tekton-pipelines wait --for=condition=SUCCEEDED=True --timeout=300s \
+            "pipelinerun/${PIPELINE_RUN_NAME}"
+
+          LOGS=$(tkn pr --namespace tekton-pipelines logs "${PIPELINE_RUN_NAME}")
+          echo "${LOGS}"
+          grep -qF "${EXPECTED_REVISION}" <<< "${LOGS}" || { echo "revision not found in logs"; exit 1; }
+          grep -qF "${EXPECTED_REPO_URL}" <<< "${LOGS}" || { echo "repository url not found in logs"; exit 1; }
+          echo "Trigger chain verified: webhook -> EventListener -> PipelineRun with expected parameters"
+
+      - name: Collect diagnostics on failure
+        if: failure()
+        run: |
+          mkdir -p /tmp/diagnostics
+          {
+            kubectl get pods -A || true
+            echo "--- flux kustomizations ---"
+            kubectl -n flux-system get kustomizations,gitrepositories || true
+            echo "--- flux kustomization details ---"
+            kubectl -n flux-system describe kustomizations || true
+            echo "--- tekton pipelineruns ---"
+            kubectl -n tekton-pipelines get pipelineruns || true
+            echo "--- recent events ---"
+            kubectl get events -A --sort-by=.lastTimestamp | tail -80 || true
+            echo "--- last pipelinerun logs ---"
+            tkn pr logs --namespace tekton-pipelines --last || true
+            echo "--- flux events ---"
+            flux -n flux-system events || true
+          } > /tmp/diagnostics/e2e-diagnostics.txt 2>&1
+
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics
+          path: /tmp/diagnostics/
+          if-no-files-found: ignore
+
+      - name: Delete cluster
+        if: always()
+        run: |
+          k3d cluster delete "${CLUSTER_NAME}" || true
