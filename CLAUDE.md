@@ -60,7 +60,7 @@ Bootstrap Flux (requires GitHub token with `repo_status` and `public_repo` scope
 ```bash
 GITHUB_TOKEN=<token> flux bootstrap github \
   --owner=<repo-owner> \
-  --repository=tekton-demo \
+  --repository=tekton-pipeline-and-task-test \
   --private=false \
   --personal=true \
   --branch=main \
@@ -130,14 +130,14 @@ kubectl get pipelineruns -n tekton-pipelines -l triggers.tekton.dev/triggers-eve
 
 ## Validation
 
-The repository uses GitHub Actions for CI (`.github/workflows/create-cluster.yml`). On every push, it:
+The primary CI workflow is `.github/workflows/e2e-test.yml`. It runs on every push to `main` and on manual dispatch, needs no repository secrets, and never writes back to the repo. On each run it:
 1. Creates a K3d cluster (K3d v5.9.0)
-2. Bootstraps Flux (Flux CLI v2.10.2)
+2. Installs Flux (Flux CLI v2.10.2) and reconciles from the committed `clusters/local` state
 3. Waits for all Kustomizations to be ready
-4. Executes a test pipeline run
-5. Triggers and verifies webhook-based pipeline execution
+4. Executes the hello-goodbye pipeline run
+5. Fires a GitLab webhook and verifies the triggered pipeline run
 
-This ensures all Tekton configurations are valid and deployable.
+When a step fails it records diagnostics as workflow annotations (kubectl state, controller logs, PipelineRun status), readable from the run page without cluster access. The older `.github/workflows/create-cluster.yml` (manual dispatch, requires a GitHub token with `repo_status` and `public_repo` scopes) is superseded by e2e-test.yml.
 
 ## Component Versions
 
@@ -160,4 +160,4 @@ This repository uses the following pinned versions (last updated: December 2026)
 
 ### CI/CD
 - **GitHub Actions**: actions/checkout@v6
-- All tool versions are explicitly pinned in `.github/workflows/create-cluster.yml` for reproducible builds
+- All tool versions are explicitly pinned in `.github/workflows/e2e-test.yml` for reproducible builds

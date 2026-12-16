@@ -1,66 +1,83 @@
 # Tekton CI Demo
 
-This Demo repository will deploy and configure a Tekton CI System. The Project will automatically bootstrap a K3d cluster with Flux.
+A self-contained demo of a Tekton CI system, deployed with Flux GitOps onto a throwaway k3d cluster. A secret-free GitHub Actions workflow rebuilds the cluster on every push to `main` and proves the whole chain end to end: Flux reconciles the Tekton stack, a sample PipelineRun finishes, and a simulated GitLab webhook kicks off a second, parameterized PipelineRun.
 
-![Layout of the Demo](demo.png)
+![Layout of the demo](demo.png)
 
-## CI of the Tekton CI
+## Components
 
-This repository uses GitHub Actions to validate the Tekton config. Every commit triggers a cluster creation and validation.
-The up-to-date bootstrap process is documented in the GitHub Actions workflow you can find in [this repo](./.github/workflows/create-cluster.yml).
+| Component | Version | Role |
+|---|---|---|
+| Tekton Pipelines | v1.19.0 | Pipeline runtime |
+| Tekton Dashboard | v0.75.0 | Web UI |
+| Tekton Triggers | v0.37.5 | Event-driven PipelineRuns from GitLab webhooks |
+| Flux | v2.10.2 | GitOps reconciliation |
+| k3d | v5.9.0 | Local Kubernetes clusters |
 
-## Cluster Bootstrap
+Four Kustomizations deploy in dependency order. `tekton-base` brings up the runtime and dashboard, `tekton-tasks` imports tasks from the Tekton Catalog, then `tekton-triggers` and `tekton-ci-config` add the event entry point and the demo pipelines.
 
-On a high level you need to provide a Github token with the following scopes: `repo_status`, `public_repo`. You can find the management dialog [here](https://github.com/settings/tokens). This token is used by the flux operator to connect to the git repository and roll-out the desired cluster state based on this repository.
+## Repository layout
 
-#### 1. Create K3d cluster that exposes a http ingress
+- `clusters/local/`: Flux entry points. `flux-system/gotk-sync.yaml` holds the GitRepository and the bootstrap Kustomization; the four `tekton-*.yaml` files point at the directories below.
+- `tekton-base/`: upstream Tekton Pipelines and Dashboard manifests.
+- `tekton-tasks/`: tasks imported from the Tekton Catalog (git-clone, buildah, buildpacks).
+- `tekton-triggers/`: EventListener, GitLab interceptor, RBAC and ingress for push events.
+- `tekton-ci-config/`: the demo pipelines and tasks (hello-goodbye, show-parameter).
+- `hello-goodbye-pipeline-run.yaml`: a PipelineRun you can apply by hand.
+- `gitlab-push-event.json` and `trigger-tekton.sh`: a canned GitLab push event and the script that posts it.
+
+## Spin up a cluster locally
+
+You need k3d, kubectl, the flux CLI and tkn on your path.
 
 ```sh
 k3d cluster create -p "8081:80@loadbalancer" --agents 2
-```
-
-This might take some time.
-
-#### 2. Switch kubectl to K3d context & inspect cluster-info
-
-```shell
 kubectl config use-context k3d-k3s-default
-kubectl cluster-info
+flux install
+kubectl apply -f clusters/local/flux-system/gotk-sync.yaml
 ```
 
-#### 3. Install Flux components with flux bootstrap:
+`gotk-sync.yaml` points Flux at this repository's public `main` branch, so no token is involved. Watch the reconciliation:
 
- ```sh
-   GITHUB_TOKEN=<token> GITHUB_USER=<username> flux bootstrap github \
-   --owner=<username-of-the-repo-owner> \
-   --repository=tekton-demo \
-   --private=false \
-   --personal=true \
-   --branch=main \
-   --path=clusters/local
- ```
-   
-#### 4. Check the progress of the deployment
-
-```shell
-kubectl get Kustomization -n flux-system -w
+```sh
+kubectl get kustomizations,gitrepositories -n flux-system -w
 ```
 
-#### 5.(optional) Connect to the Tekton Dashboard
+Once the four Tekton Kustomizations report Ready, the stack is up. Flux keeps reconciling from the committed `main` branch, so local edits only take effect after you push them, or after you patch the GitRepository to track another branch.
 
-The Dashboard is deployed and accessible via the `tekton-dashboard` service on port 9097.
+## Run a pipeline
 
-```shell
-kubectl --namespace tekton-pipelines port-forward svc/tekton-dashboard 9097:9097
+```sh
+kubectl create -n tekton-pipelines -f hello-goodbye-pipeline-run.yaml
+tkn pipelinerun logs <name> -n tekton-pipelines -f
 ```
 
-## Using the Tekton sample pipeline
+## Trigger a pipeline from a webhook
 
-You can inspect the deployed tasks and pipelines by issuing those commands. Before following along make sure to install the [CLI tools](https://tekton.dev/docs/getting-started/#set-up-the-cli).
+`trigger-tekton.sh` posts the canned GitLab push event to the EventListener on localhost:8081. The interceptor validates the token, pulls the revision and repository URL out of the payload, and the listener creates a PipelineRun labelled with the event ID:
 
-```shell
-tkn task list
-tkn pipeline list
+```sh
+./trigger-tekton.sh 2>/dev/null    # prints {"eventID":"..."}
+kubectl get pipelineruns -n tekton-pipelines -l triggers.tekton.dev/triggers-eventid=<eventID>
+tkn pipelinerun logs <triggered-run> -n tekton-pipelines
 ```
 
-Create a pipeline run as follows and issue it via `kubectl create -f hello-goodbye-pipeline-run.yaml`. This command will return the created pipelinerun which you need for reference later. E.g. enter `tkn pr logs $PIPELINE_RUN_NAME` to get the log output of the pipeline.
+The triggered run echoes the revision and repository URL from the webhook payload in its logs.
+
+## Dashboard
+
+```sh
+kubectl -n tekton-pipelines port-forward svc/tekton-dashboard 9097:9097
+```
+
+Then open http://localhost:9097.
+
+## End-to-end CI
+
+`.github/workflows/e2e-test.yml` runs on every push to `main` and on manual dispatch. It builds a fresh k3d cluster, installs Flux, reconciles from the committed state, runs the hello-goodbye PipelineRun to completion, fires the webhook, and verifies the triggered PipelineRun. It needs no repository secrets and writes nothing back to the repo.
+
+When a step fails, the workflow records diagnostics as workflow annotations: kubectl state, controller logs and PipelineRun status, readable straight from the run page.
+
+## Legacy: create-cluster.yml
+
+`.github/workflows/create-cluster.yml` is the older bootstrap flow. It wants a GitHub token with the `repo_status` and `public_repo` scopes and only runs on manual dispatch. The e2e-test workflow supersedes it.
