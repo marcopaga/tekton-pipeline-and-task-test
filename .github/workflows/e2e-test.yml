@@ -75,13 +75,45 @@ jobs:
           kubectl patch gitrepository flux-system -n flux-system --type=merge \
             -p "{\"spec\":{\"ref\":{\"branch\":\"${GITHUB_REF_NAME}\"},\"secretRef\":null}}"
 
+      - name: Create diagnostics helper (annotations are readable via the public API)
+        run: |
+          cat > /tmp/annotate.sh <<'HELPER'
+          annotate_diagnostics() {
+            local title="$1"
+            echo "::error title=${title} flux-system Kustomization::$(kubectl -n flux-system get kustomization flux-system -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}): {.message}; {end}' 2>/dev/null | head -c 6000 | tr '\n' ' ')"
+            echo "::error title=${title} GitRepository flux-system::$(kubectl -n flux-system get gitrepository flux-system -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}): {.message}; {end}' 2>/dev/null | head -c 6000 | tr '\n' ' ')"
+            echo "::warning title=${title} flux-system events::$(kubectl -n flux-system get events --sort-by=.lastTimestamp -o custom-columns='TIME:.lastTimestamp,OBJ:.involvedObject.name,REASON:.reason,MSG:.message' --no-headers 2>/dev/null | tail -15 | tr '\n' '|' | head -c 6000)"
+            echo "::warning title=${title} source-controller logs::$(kubectl -n flux-system logs deploy/source-controller --tail=30 2>/dev/null | tr '\n' '|' | head -c 6000)"
+            echo "::warning title=${title} kustomize-controller logs::$(kubectl -n flux-system logs deploy/kustomize-controller --tail=30 2>/dev/null | tr '\n' '|' | head -c 6000)"
+          }
+          HELPER
+          echo "diagnostics helper written"
+
+      - name: Wait for GitRepository to fetch (isolates source-controller problems)
+        run: |
+          # shellcheck disable=SC1091
+          source /tmp/annotate.sh
+          if ! kubectl -n flux-system wait --for=condition=Ready=True --timeout=120s \
+            gitrepository/flux-system; then
+            annotate_diagnostics "GitRepository flux-system not Ready (source fetch problem)"
+            exit 1
+          fi
+          echo "GitRepository fetched OK"
+
       - name: Wait for flux-system Kustomization
         run: |
-          kubectl -n flux-system wait --for=condition=Ready=True --timeout=300s \
-            kustomization/flux-system
+          # shellcheck disable=SC1091
+          source /tmp/annotate.sh
+          if ! kubectl -n flux-system wait --for=condition=Ready=True --timeout=300s \
+            kustomization/flux-system; then
+            annotate_diagnostics "flux-system Kustomization not Ready"
+            exit 1
+          fi
 
       - name: Wait for Tekton Kustomizations to be created and ready
         run: |
+          # shellcheck disable=SC1091
+          source /tmp/annotate.sh
           # The flux-system Kustomization creates the four Tekton Kustomizations;
           # poll until they exist, then require READY (no continue-on-error).
           for i in $(seq 1 60); do
@@ -91,8 +123,14 @@ jobs:
             echo "waiting for tekton Kustomizations to appear ($i/60)..."
             sleep 5
           done
-          kubectl -n flux-system wait --for=condition=Ready=True --timeout=600s \
-            kustomization tekton-base tekton-tasks tekton-triggers tekton-ci-config
+          if ! kubectl -n flux-system wait --for=condition=Ready=True --timeout=600s \
+            kustomization tekton-base tekton-tasks tekton-triggers tekton-ci-config; then
+            for k in tekton-base tekton-tasks tekton-triggers tekton-ci-config; do
+              echo "::error title=Kustomization ${k} not Ready::$(kubectl -n flux-system get kustomization "${k}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}): {.message}; {end}' 2>/dev/null | head -c 6000)"
+            done
+            annotate_diagnostics "tekton Kustomizations not Ready"
+            exit 1
+          fi
           kubectl -n flux-system get kustomizations
 
       - name: Assert Tekton stack is deployed
@@ -130,7 +168,12 @@ jobs:
           PF_PID=$!
           sleep 5
 
-          EVENT_ID=$(./trigger-tekton.sh | jq -r '.eventID')
+          if ! TRIGGER_RESPONSE=$(./trigger-tekton.sh 2>&1); then
+            echo "::error title=webhook request failed::$(tr '\n' '|' <<< "${TRIGGER_RESPONSE}" | head -c 4000)"
+            echo "::error title=listener logs after webhook failure::$(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 4000)"
+            exit 1
+          fi
+          EVENT_ID=$(jq -r '.eventID' <<< "${TRIGGER_RESPONSE}")
           echo "EVENT_ID=${EVENT_ID}"
 
           # Triggers creates the PipelineRun in the EventListener's namespace;
@@ -151,20 +194,26 @@ jobs:
           done
           if [ -z "${PIPELINE_RUN_NAME}" ]; then
             echo "No PipelineRun created for event ${EVENT_ID}"
-            kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 || true
+            echo "::error title=no PipelineRun for event ${EVENT_ID}::listener logs: $(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 5000)"
             exit 1
           fi
           echo "Triggered PipelineRun: ${RUN_NS}/${PIPELINE_RUN_NAME}"
           kubectl -n "${RUN_NS}" wait --for=condition=Succeeded=True --timeout=300s \
             "pipelinerun/${PIPELINE_RUN_NAME}" || {
-              kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 || true
+              echo "::error title=triggered PipelineRun not Succeeded::status: $(kubectl -n "${RUN_NS}" get pipelinerun "${PIPELINE_RUN_NAME}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}): {.message}; {end}' 2>/dev/null | head -c 4000) | listener logs: $(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 4000)"
               exit 1
             }
 
           LOGS=$(tkn pr --namespace "${RUN_NS}" logs "${PIPELINE_RUN_NAME}")
           echo "${LOGS}"
-          grep -qF "${EXPECTED_REVISION}" <<< "${LOGS}" || { echo "revision not found in logs"; exit 1; }
-          grep -qF "${EXPECTED_REPO_URL}" <<< "${LOGS}" || { echo "repository url not found in logs"; exit 1; }
+          grep -qF "${EXPECTED_REVISION}" <<< "${LOGS}" || {
+            echo "::error title=revision not found in triggered run logs::expected=${EXPECTED_REVISION}; logs tail: $(tail -c 3000 <<< "${LOGS}" | tr '\n' '|')"
+            exit 1
+          }
+          grep -qF "${EXPECTED_REPO_URL}" <<< "${LOGS}" || {
+            echo "::error title=repository url not found in triggered run logs::expected=${EXPECTED_REPO_URL}; logs tail: $(tail -c 3000 <<< "${LOGS}" | tr '\n' '|')"
+            exit 1
+          }
           kill "${PF_PID}" 2>/dev/null || true
           echo "Trigger chain verified: webhook -> EventListener -> PipelineRun with expected parameters"
 
@@ -189,6 +238,12 @@ jobs:
             echo "--- flux events ---"
             flux -n flux-system events || true
           } > /tmp/diagnostics/e2e-diagnostics.txt 2>&1
+          # Also surface the key state as annotations (readable without auth).
+          if [ -f /tmp/annotate.sh ]; then
+            # shellcheck disable=SC1091
+            source /tmp/annotate.sh
+            annotate_diagnostics "e2e failure snapshot"
+          fi
 
       - name: Upload diagnostics
         if: failure()
