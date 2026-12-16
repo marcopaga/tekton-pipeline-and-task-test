@@ -86,6 +86,41 @@ jobs:
             echo "::warning title=${title} source-controller logs::$(kubectl -n flux-system logs deploy/source-controller --tail=30 2>/dev/null | tr '\n' '|' | head -c 6000)"
             echo "::warning title=${title} kustomize-controller logs::$(kubectl -n flux-system logs deploy/kustomize-controller --tail=30 2>/dev/null | tr '\n' '|' | head -c 6000)"
           }
+
+          # Poll a PipelineRun until Succeeded=True; fail fast on Succeeded=False.
+          # (kubectl wait --for=condition=X=True never returns when X becomes False.)
+          wait_pipelinerun() {
+            local ns="$1" name="$2" timeout="$3"
+            local deadline=$((SECONDS + timeout))
+            local status reason msg
+            while [ "${SECONDS}" -lt "${deadline}" ]; do
+              status=$(kubectl -n "${ns}" get pipelinerun "${name}" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null || true)
+              if [ "${status}" = "True" ]; then
+                return 0
+              fi
+              if [ "${status}" = "False" ]; then
+                reason=$(kubectl -n "${ns}" get pipelinerun "${name}" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].reason}' 2>/dev/null || true)
+                msg=$(kubectl -n "${ns}" get pipelinerun "${name}" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].message}' 2>/dev/null || true)
+                echo "::error title=PipelineRun ${ns}/${name} failed::reason=${reason}; message=$(tr '\n' ' ' <<< "${msg}" | head -c 5000)"
+                return 1
+              fi
+              sleep 5
+            done
+            echo "::error title=PipelineRun ${ns}/${name} timed out::last observed status=${status:-none} (never reported Succeeded)"
+            return 1
+          }
+
+          # Tekton-centric cluster state as annotations (readable without auth).
+          diagnose_cluster_state() {
+            local title="$1"
+            echo "::error title=${title} pipelineruns::$(kubectl -n tekton-pipelines get pipelineruns -o custom-columns='NAME:.metadata.name,SUCCEEDED:.status.conditions[?(@.type=="Succeeded")].status,REASON:.status.conditions[?(@.type=="Succeeded")].reason' --no-headers 2>/dev/null | tr '\n' '|' | head -c 3000)"
+            echo "::warning title=${title} deployments::$(kubectl -n tekton-pipelines get deployments -o custom-columns='NAME:.metadata.name,DESIRED:.spec.replicas,READY:.status.readyReplicas' --no-headers 2>/dev/null | tr '\n' '|' | head -c 3000)"
+            echo "::warning title=${title} pods::$(kubectl -n tekton-pipelines get pods -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.conditions[?(@.type=="Ready")].status,RESTARTS:.status.containerStatuses[0].restartCount' --no-headers 2>/dev/null | tr '\n' '|' | head -c 5000)"
+            echo "::warning title=${title} taskruns::$(kubectl -n tekton-pipelines get taskruns -o custom-columns='NAME:.metadata.name,SUCCEEDED:.status.conditions[?(@.type=="Succeeded")].status,REASON:.status.conditions[?(@.type=="Succeeded")].reason' --no-headers 2>/dev/null | tr '\n' '|' | head -c 3000)"
+            echo "::warning title=${title} tekton-pipelines events::$(kubectl -n tekton-pipelines get events --sort-by=.lastTimestamp -o custom-columns='TIME:.lastTimestamp,OBJ:.involvedObject.name,REASON:.reason,MSG:.message' --no-headers 2>/dev/null | tail -25 | tr '\n' '|' | head -c 6000)"
+            echo "::warning title=${title} pipeline-controller logs::$(kubectl -n tekton-pipelines logs deploy/tekton-pipelines-controller --tail=40 2>/dev/null | tr '\n' '|' | head -c 6000)"
+            echo "::warning title=${title} webhook logs::$(kubectl -n tekton-pipelines logs deploy/tekton-pipelines-webhook --tail=40 2>/dev/null | tr '\n' '|' | head -c 6000)"
+          }
           HELPER
           echo "diagnostics helper written"
 
@@ -142,16 +177,36 @@ jobs:
           tkn task list -n tekton-pipelines | tee /tmp/tasks.txt
           grep -q "git-clone" /tmp/tasks.txt || { echo "catalog task git-clone missing"; exit 1; }
 
+      - name: Wait for Tekton controller to be ready
+        run: |
+          # shellcheck disable=SC1091
+          source /tmp/annotate.sh
+          if ! kubectl -n tekton-pipelines rollout status deployment/tekton-pipelines-controller --timeout=240s; then
+            diagnose_cluster_state "tekton controller rollout"
+            exit 1
+          fi
+
       - name: Run hello-goodbye PipelineRun to completion
         run: |
+          # shellcheck disable=SC1091
+          source /tmp/annotate.sh
           PIPELINE_RUN_NAME=$(kubectl create -n tekton-pipelines -f ./hello-goodbye-pipeline-run.yaml -o json | jq -r '.metadata.name')
+          if [ -z "${PIPELINE_RUN_NAME}" ] || [ "${PIPELINE_RUN_NAME}" = "null" ]; then
+            echo "::error title=hello-goodbye PipelineRun create failed::kubectl create returned no name"
+            exit 1
+          fi
           echo "PIPELINE_RUN_NAME=${PIPELINE_RUN_NAME}" >> "$GITHUB_ENV"
-          kubectl -n tekton-pipelines wait --for=condition=Succeeded=True --timeout=300s \
-            "pipelinerun/${PIPELINE_RUN_NAME}"
+          if ! wait_pipelinerun tekton-pipelines "${PIPELINE_RUN_NAME}" 300; then
+            diagnose_cluster_state "hello-goodbye PipelineRun"
+            echo "::warning title=hello-goodbye pr logs::$(tkn pr --namespace tekton-pipelines logs "${PIPELINE_RUN_NAME}" 2>/dev/null | tail -c 5000 | tr '\n' '|')"
+            exit 1
+          fi
           tkn pr --namespace tekton-pipelines logs "${PIPELINE_RUN_NAME}"
 
       - name: Fire GitLab webhook and verify triggered PipelineRun
         run: |
+          # shellcheck disable=SC1091
+          source /tmp/annotate.sh
           # Expected values come from the fixture itself - nothing hardcoded.
           EXPECTED_REVISION=$(jq -r '.checkout_sha' gitlab-push-event.json)
           EXPECTED_REPO_URL=$(jq -r '.repository.git_http_url' gitlab-push-event.json)
@@ -198,11 +253,11 @@ jobs:
             exit 1
           fi
           echo "Triggered PipelineRun: ${RUN_NS}/${PIPELINE_RUN_NAME}"
-          kubectl -n "${RUN_NS}" wait --for=condition=Succeeded=True --timeout=300s \
-            "pipelinerun/${PIPELINE_RUN_NAME}" || {
-              echo "::error title=triggered PipelineRun not Succeeded::status: $(kubectl -n "${RUN_NS}" get pipelinerun "${PIPELINE_RUN_NAME}" -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}): {.message}; {end}' 2>/dev/null | head -c 4000) | listener logs: $(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 4000)"
-              exit 1
-            }
+          if ! wait_pipelinerun "${RUN_NS}" "${PIPELINE_RUN_NAME}" 300; then
+            echo "::error title=listener logs after triggered run failure::$(kubectl -n tekton-pipelines logs deploy/el-gitlab-listener --tail=50 2>/dev/null | tr '\n' '|' | head -c 4000)"
+            diagnose_cluster_state "triggered PipelineRun"
+            exit 1
+          fi
 
           LOGS=$(tkn pr --namespace "${RUN_NS}" logs "${PIPELINE_RUN_NAME}")
           echo "${LOGS}"
