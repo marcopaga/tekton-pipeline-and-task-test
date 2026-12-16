@@ -9,19 +9,39 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v6
 
       - name: Set output
         id: vars
-        run: echo ::set-output name=branch_name::${GITHUB_REF#refs/*/}
+        run: echo "branch_name=${GITHUB_REF#refs/*/}" >> $GITHUB_OUTPUT
 
-      - name: Install K3d (see https://k3d.io/#installation), Flux, Tekton CLI & jq
+      - name: Install K3d, Flux, Tekton CLI & jq (pinned versions)
         run: |
-          brew install fluxcd/tap/flux
-          brew install k3d
-          brew tap tektoncd/tools
-          brew install tektoncd/tools/tektoncd-cli
-          brew install jq
+          # Install K3d v5.8.3
+          curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.8.3 bash
+
+          # Install Flux CLI v2.7.5
+          curl -s https://fluxcd.io/install.sh | sudo FLUX_VERSION=2.7.5 bash
+
+          # Install Tekton CLI v0.43.0
+          curl -LO https://github.com/tektoncd/cli/releases/download/v0.43.0/tkn_0.43.0_Linux_x86_64.tar.gz
+          tar xzf tkn_0.43.0_Linux_x86_64.tar.gz
+          sudo install tkn /usr/local/bin/tkn
+          rm tkn tkn_0.43.0_Linux_x86_64.tar.gz
+
+          # Install jq
+          sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Verify installed tool versions
+        run: |
+          echo "K3d version:"
+          k3d version
+          echo "Flux version:"
+          flux --version
+          echo "Tekton CLI version:"
+          tkn version
+          echo "jq version:"
+          jq --version
 
       - name: Bootstrap K3d
         run: |

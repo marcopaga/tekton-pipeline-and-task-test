@@ -38,8 +38,6 @@ spec:
                 pipelineRef:
                   name: show-parameter-pipeline
                 params:
-                  - name: image
-                    value: test-image-build-by-buildpack-and-triggered:latest
                   - name: git-repository-url
                     value: $(tt.params.git-repository-url)
                   - name: git-revision
