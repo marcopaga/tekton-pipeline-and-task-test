@@ -4,6 +4,23 @@ A self-contained demo of a Tekton CI system, deployed with Flux GitOps onto a th
 
 ![Layout of the demo](demo.png)
 
+## Architecture
+
+Flux watches this repository and reconciles four Kustomizations in dependency order. Each applies one directory of manifests to the cluster.
+
+```mermaid
+flowchart TD
+    repo[("GitHub repository<br/>branch main")]
+    repo --> gitrepo["GitRepository flux-system<br/>polled every 1m"]
+    gitrepo --> entry["Kustomization flux-system<br/>clusters/local"]
+    entry --> base["tekton-base<br/>Tekton Pipelines v1.19.0<br/>Tekton Dashboard v0.75.0"]
+    base --> tasks["tekton-tasks<br/>Catalog tasks<br/>git-clone, buildah, buildpacks"]
+    tasks --> ci["tekton-ci-config<br/>Demo pipelines and tasks<br/>hello-goodbye, show-parameter"]
+    ci --> triggers["tekton-triggers<br/>EventListener, interceptor, RBAC"]
+```
+
+`tekton-base` installs the Pipelines runtime and the Dashboard. The three Kustomizations that follow target the `tekton-pipelines` namespace. Tekton labels that namespace and `tekton-pipelines-resolvers` with `pod-security.kubernetes.io/enforce: restricted`, so the demo pods have to satisfy the restricted profile. The tasks run as non-root user 65532 with all capabilities dropped and a seccomp profile in place, and the PipelineRuns forward a matching pod security context through `taskRunTemplate`.
+
 ## Components
 
 | Component | Version | Role |
@@ -13,8 +30,6 @@ A self-contained demo of a Tekton CI system, deployed with Flux GitOps onto a th
 | Tekton Triggers | v0.37.5 | Event-driven PipelineRuns from GitLab webhooks |
 | Flux | v2.10.2 | GitOps reconciliation |
 | k3d | v5.9.0 | Local Kubernetes clusters |
-
-Four Kustomizations deploy in dependency order. `tekton-base` brings up the runtime and dashboard, `tekton-tasks` imports tasks from the Tekton Catalog, then `tekton-triggers` and `tekton-ci-config` add the event entry point and the demo pipelines.
 
 ## Repository layout
 
@@ -75,6 +90,16 @@ Then open http://localhost:9097.
 ## End-to-end CI
 
 `.github/workflows/e2e-test.yml` runs on every push to `main` and on manual dispatch. It builds a fresh k3d cluster, installs Flux, reconciles from the committed state, runs the hello-goodbye PipelineRun to completion, fires the webhook, and verifies the triggered PipelineRun. It needs no repository secrets and writes nothing back to the repo.
+
+```mermaid
+flowchart TD
+    push["Push to main or manual dispatch"] --> runner["GitHub Actions runner"]
+    runner --> cluster["Create k3d cluster<br/>install Flux"]
+    cluster --> reconcile["Reconcile committed state<br/>wait for Tekton Kustomizations"]
+    reconcile --> pr["hello-goodbye PipelineRun<br/>to Succeeded"]
+    pr --> webhook["Fire GitLab webhook<br/>verify triggered PipelineRun"]
+    webhook --> teardown["Delete cluster<br/>report result"]
+```
 
 When a step fails, the workflow records diagnostics as workflow annotations: kubectl state, controller logs and PipelineRun status, readable straight from the run page.
 
